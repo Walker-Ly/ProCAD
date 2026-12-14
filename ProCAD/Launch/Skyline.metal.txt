@@ -1,0 +1,340 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// X across the avenue, Y down the avenue, Z up. Distances are in metres.
+struct Flight {
+    float4 eye;       // xyz, time
+    float4 right;     // xyz, tan of the vertical half field of view
+    float4 up;        // xyz, aspect
+    float4 forward;   // xyz, travel fraction
+    float4 sun;       // xyz, blueprint transition
+    float4 reveal;    // roll progress, speed, width and height
+};
+struct Block {
+    float4 footprint; // centre XY, half widths
+    float4 levels;    // min Z, max Z, rise delay, duration
+    float4 style;     // seed, type, corner inset, orientation
+};
+struct TowerIn {
+    float4 position [[position]];
+    float3 point;
+    float3 normal [[flat]];
+    float2 local;
+    float2 extent [[flat]];
+    float4 style [[flat]];
+    float2 rise [[flat]];
+};
+struct Screen {float4 position [[position]];float2 uv;};
+struct Sheet {float4 position [[position]];float2 uv;float4 winding;};
+
+static float hash(float2 p){
+    float3 q=fract(float3(p.xyx)*float3(0.1031f,0.11369f,0.13787f));
+    q+=dot(q,q.yzx+19.19f);
+    return fract((q.x+q.y)*q.z);
+}
+static float noise(float2 st){
+    float2 p=floor(st),f=fract(st);
+    f=f*f*(3-2*f);
+    return mix(mix(hash(p),hash(p+float2(1,0)),f.x),mix(hash(p+float2(0,1)),hash(p+1),f.x),f.y);
+}
+static float softLine(float x,float w,float aa){
+    return 1-smoothstep(max(0.0f,w-aa),w+aa,abs(x));
+}
+static float stripe(float v,float width){
+    float d=abs(fract(v+0.5f)-0.5f);
+    float aa=max(fwidth(v),1.e-5f);
+    return softLine(d,width,aa)*min(1.0f,2*width/aa);
+}
+static float avenue(float y){return 17*sin(y*0.008f-0.4f)+11*sin(y*0.014f);}
+static float4 project(float3 p, constant Flight& f) {
+    float3 d=p-f.eye.xyz;
+    float z=dot(d,f.forward.xyz);
+    float2 xy=float2(dot(d,f.right.xyz)/f.up.w,dot(d,f.up.xyz))/f.right.w;
+    return float4(xy,(z-0.45f)*1.0001f,z);
+}
+static float3 sky(float3 v,constant Flight& f) {
+    float sun=max(0.0f,dot(v,f.sun.xyz));
+    float h=max(0.0f,v.z);
+    float3 blue=float3(0.025f,0.096f,0.206f);
+    float3 horizon=mix(float3(0.32f,0.49f,0.63f),float3(1.4f,0.58f,0.185f),powr(sun,7.0f));
+    float3 c=mix(horizon,blue,1-exp(-h*5));
+    float2 st=float2(atan2(v.x,v.y)*2.5f,v.z*13.0f)+2.7f;
+    float cloud=noise(st+4.0f)*0.43f+noise(st*2.8f)*0.26f+noise(st*6.2f)*0.2f+noise(st*13.6f)*0.11f;
+    c=mix(c,mix(float3(0.047f,0.10f,0.20f),float3(1.15f,0.64f,0.37f),powr(sun,14.0f)*cloud),smoothstep(0.37f,0.71f,cloud)*0.85f);
+    c+=float3(1,0.47f,0.13f)*(0.54f*powr(sun,55.0f)+2.0f*powr(sun,510.0f)+12*smoothstep(0.99962f,0.99974f,sun));
+    return c;
+}
+static float3 haze(float3 c,float3 v,float distance,constant Flight& f) {
+    float a=1-exp(-0.00143f*max(distance-12.0f,0.0f));
+    float sun=powr(saturate(dot(v,f.sun.xyz)),14.0f);
+    float3 air=mix(float3(0.12f,0.24f,0.355f),float3(1.01f,0.42f,0.14f),sun);
+    return mix(c,air,min(0.96f,a));
+}
+vertex Screen fullscreen(uint i [[vertex_id]]) {
+    float2 p=float2(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f);
+    return {float4(p,0.99999f,1),p*float2(0.5f,-0.5f)+0.5f};
+}
+fragment float4 skylineBackdrop(Screen in [[stage_in]],constant Flight& f [[buffer(1)]]) {
+    float2 uv=in.uv*float2(2,-2)+float2(-1,1);
+    float3 ray=normalize(f.forward.xyz+f.right.w*(f.right.xyz*uv.x*f.up.w+f.up.xyz*uv.y));
+    float3 c=sky(ray,f);
+    if(ray.z<0){
+        float depth=-f.eye.z/min(ray.z,-1e-5f);
+        float3 hit=f.eye.xyz+ray*depth;
+        float2 p=hit.xy;
+        p.x-=avenue(p.y);
+        float road=abs(p.x);
+        float glow=0.45f+0.55f*powr(saturate(dot(ray,f.sun.xyz)),40.0f);
+        float side=abs(fract((p.y-18)/72)-0.5f)*72;
+        float3 concrete=float3(0.036f,0.053f,0.077f)+0.009f*noise(p*0.5f);
+        if(road<19 || side<8) concrete*=0.44f;
+        float lanes=1-smoothstep(16.3f,16.8f,road);
+        float grid=stripe(p.x/16.0f,0.005f)+stripe(p.y/16.0f,0.005f);
+        float dash=step(0.52f,fract(p.y/10.0f));
+        float lines=stripe(road/4,0.020f)*dash*lanes;
+        concrete+=float3(0.50f,0.49f,0.40f)*lines*0.40f;
+        float lamp=softLine(road-18.2f,0.11f,max(0.01f,fwidth(road)));
+        concrete+=float3(0.93f,0.46f,0.15f)*lamp*1.3f;
+        float centre=exp(-abs(road-0.86f)*2.8f);
+        concrete+=float3(0.42f,1,0.08f)*centre*2.5f;
+        float3 r=reflect(ray,float3(0,0,1));
+        concrete+=float3(1,0.49f,0.17f)*powr(saturate(dot(r,f.sun.xyz)),120.0f)*0.38f*lanes;
+        // Running light trails travel on lane centre lines.
+        float lane=floor(road/4);
+        float x=(fract(road/4)-0.5f)*4;
+        float rate=22.0f+hash(float2(lane,2))*16.0f;
+        float progress=fract((p.y*sign(p.x)+f.eye.w*rate)/91.0f+hash(float2(lane,sign(p.x))));
+        float trails=exp(-abs(abs(x)-0.61f)*9);
+        float car=(0.34f*exp(-abs(x)*1.25f)+1.7f*trails)*exp(-progress*4.8f)*smoothstep(0.0f,0.08f,progress);
+        car+=trails*3.2f*exp(-abs(progress-0.07f)*35.0f);
+        concrete+=mix(float3(2.4f,0.14f,0.035f),float3(0.38f,0.88f,1.4f),step(0.0f,p.x))*lanes*car*1.7f;
+        float2 paving=float2((road-48)/62,(p.y-18)/72);
+        float2 parcel=abs(fract(paving+0.5f)-0.5f);
+        float lot=softLine(max(parcel.x,parcel.y)-0.36f,0.005f,0.009f+fwidth(parcel.y));
+        float edge=exp(-0.4f*abs(road-18.65f)-abs(fract(p.y/29.0f+0.5f)-0.5f)*13);
+        concrete+=float3(1,0.64f,0.24f)*0.41f*edge+float3(0.06f,0.46f,0.72f)*lot*0.54f;
+        concrete+=grid*float3(0.035f,0.135f,0.195f)*(1-lanes);
+        concrete+=float3(0.05f,0.28f,0.46f)*exp(-abs(p.y-f.eye.w*174.0f-53.0f)*0.08f)*glow;
+        float3 ground=haze(concrete,ray,depth,f);
+        c=mix(c,ground,smoothstep(0.0f,0.052f,-ray.z));
+    }
+    return float4(c,1);
+}
+static float2 outline(uint id,float2 halfSize,float k) {
+    float x=halfSize.x,y=halfSize.y;
+    float2 pts[8]={float2(-x+k,-y),float2(x-k,-y),float2(x,-y+k),float2(x,y-k),
+                   float2(x-k,y),float2(-x+k,y),float2(-x,y-k),float2(-x,-y+k)};
+    return pts[id&7];
+}
+static float2 rotate(float2 p,float phi) {
+    float2 rot=float2(cos(phi),sin(phi));
+    return float2(rot.x*p.x-rot.y*p.y,rot.y*p.x+rot.x*p.y);
+}
+// Eight chamfered facade strips, roof and underside. Z grows from the
+// survey plane. Windows use world-height coordinates throughout the rise.
+vertex TowerIn raiseTower(uint vid [[vertex_id]],uint i [[instance_id]],const device Block *blocks [[buffer(0)]],
+                          constant Flight& f [[buffer(1)]]) {
+    Block b=blocks[i];
+    float build=saturate((f.eye.w-b.levels.z)/b.levels.w);
+    float rise=build*build*(3-2*build);
+    float low=b.levels.x*rise,high=b.levels.y*rise;
+    float2 size=b.footprint.zw;
+    uint edge=vid<48?vid/6:((vid-48)/3)%8;
+    float2 a=outline(edge,size,b.style.z),z=outline(edge+1,size,b.style.z);
+    float2 point,tex;
+    float3 normal;
+    float altitude;
+    if(vid<48){
+        uint v=vid%6;
+        bool right=v==1||v==2||v==4;
+        bool top=v==2||v==4||v==5;
+        point=right?z:a;
+        altitude=top?high:low;
+        float2 tangent=z-a;
+        normal=float3(rotate(normalize(float2(tangent.y,-tangent.x)),b.style.w),0);
+        tex=float2(right?length(tangent):0,altitude);
+    }else{
+        bool top=vid<72;
+        uint k=vid%3;
+        point=k==0?float2(0):((k==1)==top?a:z);
+        altitude=top?high:low;
+        normal=float3(0,0,top?1:-1);
+        tex=point;
+    }
+    float3 world=float3(rotate(point,b.style.w)+b.footprint.xy,altitude);
+    float4 projected=project(world,f);
+    if(build<=0)projected=float4(0,0,-1,1);
+    return {projected,world,normal,tex,float2(length(z-a),high),b.style,float2(build,low)};
+}
+
+fragment float4 towerGlass(TowerIn in [[stage_in]],constant Flight& f [[buffer(1)]]) {
+    float3 n=in.normal;
+    float3 v=normalize(in.point-f.eye.xyz);
+    float depth=distance(in.point,f.eye.xyz);
+    float seed=in.style.x;
+    int type=int(in.style.y);
+    float top=in.extent.y-in.point.z;
+    float corner=min(in.local.x,in.extent.x-in.local.x);
+    float af=max(0.02f,fwidth(in.point.z));
+    float3 ice=float3(0.20f,0.69f,1.0f);
+    float3 mint=float3(0.42f,1.0f,0.02f);
+    float3 warm=float3(1.0f,0.52f,0.18f);
+    float3 c;
+    if(n.z==0){
+        float panel=type==2?2.26f:3.16f;
+        float level=type==3?3.02f:3.75f;
+        float2 tile=in.local/float2(panel,level);
+        float2 ij=floor(tile)+float2(seed*170,seed*233);
+        float id=hash(ij);
+        float row=hash(float2(ij.y,seed));
+        float2 uv=fract(tile);
+        float vertical=stripe(tile.x,0.023f),band=stripe(tile.y,0.058f);
+        float edge=softLine(corner,0.12f,max(fwidth(in.local.x),0.055f));
+        float3 glass=reflect(v,n);
+        glass=normalize(glass+float3(0,0,(id-0.5f)*0.036f));
+        float fresnel=powr(1-saturate(abs(dot(v,n))),2.8f);
+        float3 reflected=sky(glass,f);
+        float bearing=atan2(glass.y,glass.x);
+        float silhouette=hash(float2(floor(bearing*17),floor(in.point.y/70)))*0.30f+0.05f;
+        float opposite=smoothstep(silhouette-0.018f,silhouette+0.018f,glass.z+in.point.z*0.0028f);
+        reflected=mix(float3(0.01f,0.045f,0.084f)+0.012f*stripe(bearing*41,0.16f),reflected,opposite);
+        float3 tint=mix(float3(0.10f,0.205f,0.28f),float3(0.27f,0.39f,0.48f),seed);
+        if(type==2) tint*=1.25f;
+        c=reflected*tint*(0.50f+0.54f*id+fresnel);
+        c+=float3(0.006f,0.016f,0.032f)*(1+row);
+        float window=step(0.77f+0.14f*seed,id*0.76f+row*0.33f);
+        float lit=(0.13f+0.68f*smoothstep(0.14f,0.94f,uv.y))*window;
+        float strip=softLine(uv.y-0.76f,0.055f,max(0.018f,fwidth(tile.y)));
+        float3 interior=mix(warm,ice,step(0.84f,hash(ij+44.0f)));
+        c+=interior*(lit*0.73f+strip*window*1.6f);
+        c*=1-0.76f*max(vertical,band);
+        float fins=stripe(tile.x*0.5f,0.03f);
+        if(type==1)c+=float3(0.23f,0.32f,0.43f)*fins*(0.45f+seed);
+        if(type==2)c+=float3(0.24f,0.34f,0.42f)*stripe(tile.y/3,0.038f);
+        if(type==3)c+=warm*1.4f*stripe(tile.y/4,0.019f);
+        float topLine=softLine(top-0.8f,0.32f,af);
+        c+=mix(ice,warm,step(0.65f,seed))*(topLine*1.45f+edge*0.32f);
+        if(type==4) c=float3(0.032f,0.058f,0.085f)+0.24f*stripe(in.point.z*0.6f,0.055f);
+        if(type==5)c+=mint*(edge+topLine+0.25f*stripe(tile.y/7,0.035f))*1.4f;
+        if(type==6)c+=ice*(0.38f+0.45f*edge);
+        // The advancing construction front crosses the facade at a fixed floor pitch.
+        float ignition=(1-smoothstep(0.70f,1.0f,in.rise.x))*exp(-top*0.12f);
+        c+=mix(ice,mint,seed)*ignition*(0.3f+2.2f*topLine+edge);
+        float drawing=smoothstep(0.68f,1.0f,f.sun.w);
+        float construction=max(stripe(tile.x/3,0.013f),stripe(tile.y/4,0.013f));
+        c=mix(c,ice*(0.85f*edge+topLine+0.45f*construction)+float3(0.01f,0.025f,0.04f),drawing);
+        c*=0.58f+0.42f*smoothstep(0.0f,23.0f,in.point.z);
+    } else {
+        float2 uv=in.local*0.21f;
+        c=float3(0.026f,0.055f,0.092f)+0.019f*(stripe(uv.x,0.025f)+stripe(uv.y,0.025f));
+        if(n.z<0)c*=0.32f;
+        if(type==6)c=mint*2;
+    }
+    if(type==7)c=warm*4.7f;
+    return float4(haze(c,v,depth,f),1);
+}
+
+fragment float4 flightFinish(Screen in [[stage_in]],constant Flight& f [[buffer(1)]],
+                             texture2d<float> source [[texture(0)]]) {
+    constexpr sampler sample2D(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 uv=in.uv;
+    float2 axis=uv-0.5f;
+    float2 pixels=1.0f/f.reveal.zw;
+    float3 c=source.sample(sample2D,uv).rgb;
+    float3 bloom=0;
+    float speed=f.reveal.y;
+    for(int j=1;j<=6;j++){
+        float u=float(j)/6;
+        float2 off=axis*u*speed*0.014f;
+        float3 tap=source.sample(sample2D,uv-off).rgb;
+        c+=tap*0.11f;
+        float3 glint=source.sample(sample2D,uv+float2((j%2==0?1:-1)*u*16*pixels.x,0)).rgb;
+        bloom+=max(glint-0.62f,0.0f);
+    }
+    c=c/1.66f+bloom*float3(0.058f,0.052f,0.05f);
+    float4 s=project(f.eye.xyz+f.sun.xyz*800.0f,f);
+    float2 sunUV=s.xy/s.w*float2(0.5f,-0.5f)+0.5f;
+    float2 toSun=(uv-sunUV)*float2(f.up.w,1);
+    float reveal=smoothstep(0.95f,2.0f,source.sample(sample2D,sunUV).r);
+    if(s.w>0 && all(sunUV>=0) && all(sunUV<=1)){
+        c+=float3(1,0.55f,0.25f)*reveal*(0.08f*exp(-length(toSun)*4.0f)
+            +0.25f*exp(-abs(toSun.y)*200.0f-length(toSun)*3.0f));
+    }
+    float edge=dot(axis,axis);
+    c*=1.0f-0.85f*edge;
+    c=max(0.0f,c-0.004f);
+    c=(c*(2.51f*c+0.03f))/(c*(2.43f*c+0.59f)+0.14f);
+    float grain=(hash(floor(in.position.xy)+floor(f.eye.w*30))-0.5f)*0.012f;
+    c+=grain;
+    c=mix(c,float3(0.005f,0.025f,0.06f),0.56f*f.sun.w);
+    c*=smoothstep(-0.10f,0.19f,f.eye.w);
+    return float4(saturate(c),1);
+}
+
+
+// A ruled sheet with an Archimedean spiral at the unwinding edge. The
+// arclength parameter stays attached to the paper so the print never slides.
+vertex Sheet paperRoll(uint vid [[vertex_id]],constant Flight& f [[buffer(1)]]) {
+    float u=float(vid/2)/512.0f, v=float(vid%2);
+    float width=f.up.w*2.10f;
+    float edge=f.reveal.x*width;
+    float remaining=max(0.0f,width-edge);
+    float s=max(0.0f,u*width-edge);
+    float pitch=0.009f;
+    float r0=sqrt(0.0064f+2*pitch*remaining);
+    float radius=sqrt(max(0.0064f,r0*r0-2*pitch*s));
+    float theta=2*s/(r0+radius);
+    float x=min(edge,u*width)+radius*sin(theta)-0.5f*width;
+    float z=r0-radius*cos(theta);
+    float tilt=(1-smoothstep(0.0f,0.7f,f.reveal.x))*0.04f;
+    float y=(0.5f-v)*2.14f;
+    float2 position=rotate(float2(x,y),tilt);
+    float w=1-z*0.25f;
+    float4 clip=float4(position.x/f.up.w,position.y,0.88f-z,w);
+    return {clip,float2(u,v),float4(theta,z,edge-u*width,r0)};
+}
+fragment float4 blueprint(Sheet in [[stage_in]],constant Flight& f [[buffer(1)]],
+                          texture2d<float> title [[texture(0)]],texture2d<float> logo [[texture(1)]]) {
+    constexpr sampler s(coord::normalized,address::clamp_to_zero,filter::linear,mip_filter::linear);
+    float2 paper=(in.uv-0.5f)*float2(2.10f*f.up.w,2.14f);
+    float2 p=paper;
+    float angle=in.winding.x;
+    float along=in.winding.z, radius=in.winding.w;
+    float fibres=hash(floor(in.uv*float2(3400,2100)));
+    float3 ink=float3(0.12f,0.52f,0.88f);
+    float3 pale=float3(0.45f,0.80f,1.0f);
+    float3 colour=mix(float3(0.004f,0.018f,0.055f),float3(0.012f,0.084f,0.184f),exp(-0.59f*dot(p,p)));
+    float2 cells=p*25;
+    float grid=0.04f*(stripe(cells.x,0.009f)+stripe(cells.y,0.009f));
+    grid+=0.075f*(stripe(cells.x*0.2f,0.005f)+stripe(cells.y*0.2f,0.005f));
+    colour+=ink*grid+float3(0.0015f,0.004f,0.006f)*fibres;
+    colour+=float3(0.005f,0.019f,0.031f)*noise(p*13.0f);
+    float2 titleUV=(p/float2(3.2f,2))+0.5f;
+    float4 drawn=title.sample(s,titleUV);
+    colour=mix(colour,drawn.rgb,drawn.a);
+    float metric=0.14f*softLine(p.y+0.13f,0.0015f,fwidth(p.y));
+    colour+=ink*metric;
+    // Sample the uploaded photograph itself, including the original highlight
+    // on the rim. The black exterior of the supplied PNG is outside the print.
+    float2 uv=(paper+float2(0,0.15f))/1.36f+float2(0.492f,0.499f);
+    float3 artwork=logo.sample(s,uv).rgb;
+    float2 d=abs(uv-float2(0.492f,0.499f))/0.438f;
+    float hull=powr(powr(d.x,3.4f)+powr(d.y,3.4f),1.0f/3.4f);
+    float silhouette=max(1-smoothstep(0.944f,0.988f,hull),smoothstep(0.0008f,0.014f,max(max(artwork.r,artwork.g),artwork.b)));
+    colour*=1-0.34f*exp(-abs(hull-1.0f)*21);
+    colour=mix(colour,artwork,silhouette);
+    float highlight=exp(-abs(p.x-p.y*0.17f-(f.eye.w-6.1f)*2.9f)*7.5f);
+    colour+=pale*highlight*0.08f*silhouette;
+    if(along<0) {
+        float back=saturate(-cos(angle));
+        float rim=powr(saturate(-cos(angle-0.48f)),10.0f);
+        float3 reverse=float3(0.09f,0.21f,0.37f)+pale*(0.16f*back+0.62f*rim+0.042f*grid);
+        reverse+=ink*0.07f*stripe(p.y*78.0f,0.045f);
+        colour=mix(colour*0.65f,reverse,smoothstep(-0.15f,0.11f,-cos(angle)));
+    } else {
+        float across=max(0.0f,along-radius*0.92f);
+        float shadow=smoothstep(0.0f,radius*1.12f,across);
+        colour*=mix(0.48f,1.0f,mix(shadow,1.0f,smoothstep(0.93f,1.07f,f.reveal.x)));
+    }
+    return float4(saturate(colour),1);
+}

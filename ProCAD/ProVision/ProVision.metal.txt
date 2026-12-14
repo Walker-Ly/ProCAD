@@ -1,0 +1,614 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// All world positions below are relative to the camera pivot. Mesh positions
+// are stored relative to per-body origins. The CPU subtracts in binary64.
+struct Frame {
+    float4 right, up, eye;        // xyz unit vectors, w half widths and distance
+    float4 clip;                  // near, far, perspective, section height
+    float4 floor;                 // grid phase XY, receiver z, spacing
+    float4 options;                // grid, background, shadows, exposure
+    float4 light;                 // direction, orthographic shadow radius
+    float4 center;                // shadow origin, depth bias
+    float4 axes;                  // world origin, lamp count, contact pass
+    float4 sun, sky, room, footprint, grounds;
+};
+struct Part {
+    float4 offset;                // w body selection
+    float4 color;                 // sRGB and metallic
+    float4 finish;                // roughness, selected face, edge, wireframe
+    float4 marker, texture, grain, extent, lamp;
+};
+struct MeshVertex { packed_float3 position; packed_float3 normal; uint face; };
+struct Guide { packed_float3 position; uint edge; };
+struct SurfaceIn {
+    float4 position [[position]];
+    float3 p;
+    float3 n;
+    uint face [[flat]];
+};
+struct LineIn { float4 position [[position]]; float z; uint edge [[flat]]; };
+struct PointIn { float4 position [[position]]; float size [[point_size]]; };
+struct Background { float4 position [[position]]; float2 uv; };
+
+static float4 clipPosition(float3 p, constant Frame &f) {
+    float2 xy = float2(dot(p,f.right.xyz)/f.right.w,dot(p,f.up.xyz)/f.up.w);
+    float z=dot(p,f.eye.xyz);
+    float n=f.clip.x, far=f.clip.y;
+    if (f.clip.z>0.5f) {
+        float d=f.eye.w-z;
+        return float4(xy,(d-n)*far/((far-n)*f.eye.w),d/f.eye.w);
+    }
+    return float4(xy,0.5f-0.5f*z/far,1);
+}
+static float3 shadowPosition(float3 p,constant Frame &f) {
+    float3 l=f.light.xyz, r=normalize(cross(float3(0,0,1),l)), u=cross(l,r);
+    float3 v=(p-f.center.xyz)/f.light.w;
+    return float3(dot(v,r),dot(v,u),0.5f-0.5f*dot(v,l));
+}
+static float visibility(float3 p, constant Frame &f, depth2d<float> map) {
+    if (f.options.z<0.5f) return 1.0f;
+    float3 q=shadowPosition(p,f);
+    if (max(abs(q.x),abs(q.y))>0.999f || q.z>1 || q.z<0) return 1.0f;
+    constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::less_equal);
+    float2 uv=q.xy*float2(0.5f,-0.5f)+0.5f;
+    float sum=0.0f;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++)
+        sum+=map.sample_compare(s,uv+float2(x,y)*1.2f/float(map.get_width()),q.z-f.center.w);
+    return sum/9.0f;
+}
+
+static float3 applyYaw(float3 v,float2 sc) {
+    return float3(dot(v.xy,float2(sc.y,-sc.x)),dot(v.xy,sc),v.z);
+}
+static float3 modelPosition(const device MeshVertex& v,constant Part& part){
+    float3 local=float3(v.position);
+    if((v.face&0xc0000000u)!=0) local=applyYaw(local*part.extent.xyz,part.texture.zw);
+    return local+part.offset.xyz;
+}
+vertex SurfaceIn makeSurface(uint vid [[vertex_id]], const device MeshVertex *v [[buffer(0)]],
+                             constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    float3 p=modelPosition(v[vid],part);
+    float3 normal=float3(v[vid].normal);
+    if((v[vid].face&0xc0000000u)!=0)normal=normalize(applyYaw(normal/part.extent.xyz,part.texture.zw));
+    return {clipPosition(p,f),p,normal,v[vid].face};
+}
+vertex LineIn makeShadow(uint vid [[vertex_id]],const device MeshVertex *v [[buffer(0)]],
+                         constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    float3 p=modelPosition(v[vid],part);
+    return {float4(shadowPosition(p,f),1),p.z,0};
+}
+fragment void writeDepth(LineIn in [[stage_in]],constant Frame &f [[buffer(1)]]) {
+    if(in.z>f.clip.w) discard_fragment();
+}
+static float3 linear(float3 c) {return pow(max(c,float3(0)),float3(2.2f));}
+static float3 fresnel(float3 f0,float v) {return f0+(1-f0)*powr(saturate(1-v),5.0f);}
+
+static float3 lobe(float3 normal,float3 view,float3 light,float3 specular,float3 diffuse,
+                   float roughness,float3 intensity) {
+    float3 h=normalize(view+light);
+    float nv=max(dot(normal,view),0.001f),nl=saturate(dot(normal,light));
+    float nh=saturate(dot(normal,h)),vh=saturate(dot(view,h));
+    float a=roughness*roughness, a2=a*a;
+    float denom=nh*nh*(a2-1)+1;
+    float d=a2/(M_PI_F*denom*denom+0.000001f);
+    float k=powr(roughness+1,2.0f)*0.125f;
+    float g=(nv*(1-k)+k)*(nl*(1-k)+k);
+    float3 fr=fresnel(specular,vh);
+    return intensity*nl*(diffuse*(1-fr)/M_PI_F+fr*(0.25f*d/g));
+}
+
+struct PanelLamp { float4 center, axes, energy; };
+static float3 panelPoint(PanelLamp panel, float2 uv) {
+    float2 x=panel.axes.xy,y=float2(-x.y,x.x);
+    return panel.center.xyz+float3(x*panel.axes.z*uv.x+y*panel.axes.w*uv.y,0);
+}
+static float3 panelLighting(float3 p,float3 n,float3 v,float3 f0,float3 base,float rough,PanelLamp panel) {
+    if(p.z>=panel.center.z)return float3(0);
+    bool bar=panel.axes.z>4*panel.axes.w;
+    int count=bar?6:1;
+    float3 result=0;
+    for(int j=0;j<count;j++) {
+        float3 target=panelPoint(panel,float2((float(j)+0.5f)*2.0f/count-1.0f,0));
+        float3 delta=target-p;
+        float d2=max(dot(delta,delta),1e-5f);
+        float3 dir=delta*rsqrt(d2);
+        float3 energy=panel.energy.rgb*saturate(dir.z)/(d2+24000.0f);
+        result+=lobe(n,v,dir,f0,base,max(rough,0.38f),energy);
+    }
+    return result/float(count);
+}
+
+// Analytic studio light panels give curved metal a continuous reflection.
+// Broad panels and a soft horizon approximate the environment integral.
+static float3 studio(float3 r,float roughness) {
+    float t=roughness;
+    float sky=smoothstep(-0.45f,0.85f,r.z);
+    float3 base=mix(float3(0.115f,0.135f,0.18f),float3(0.58f,0.68f,0.84f),sky);
+    float horizon=exp(-abs(r.z-0.08f)*(11.0f-7.0f*t));
+    float band=exp(-abs(r.x+0.43f)*(19.0f-14.0f*t))*smoothstep(-0.4f,0.25f,r.z);
+    float strip=exp(-abs(r.y-0.30f)*(21.0f-15.0f*t))*smoothstep(-0.9f,0.6f,r.x);
+    float roof=powr(saturate(dot(r,normalize(float3(-0.3f,0.6f,0.85f)))),18.0f-13.0f*t);
+    return base + (1-0.65f*t)*(float3(0.32f,0.42f,0.60f)*horizon+
+        float3(1.6f,1.7f,1.9f)*band+float3(1.8f,1.6f,1.3f)*strip+1.3f*roof);
+}
+// Atelier material library. Each atlas sample uses a mirrored domain with
+// a guard band and bounded mip level to keep neighboring scans separate.
+static float hash2(float2 p) {
+    float3 p3=fract(p.xyx*float3(0.1031f,0.11369f,0.13787f));
+    p3+=dot(p3,p3.yzx+19.19f);
+    return fract((p3.x+p3.y)*p3.z);
+}
+static float noise(float2 uv) {
+    float2 ij=floor(uv),t=fract(uv);
+    t=t*t*(3.0f-2.0f*t);
+    return mix(mix(hash2(ij),hash2(ij+float2(1,0)),t.x),
+               mix(hash2(ij+float2(0,1)),hash2(ij+1.0f),t.x),t.y);
+}
+static float3 plantColor(float3 p,float3 c,float3 base,uint tag){
+    if((tag&0x40000000u)!=0) {
+        float grain=noise(p.xy*0.032f+p.z*0.002f)+0.38f*noise(p.xy*0.32f+p.z*0.013f);
+        return float3(0.135f,0.087f,0.050f)*(0.33f+1.15f*grain);
+    }
+    if((tag&0x80000000u)==0)return c;
+    float tint=float((tag>>16)&255u)/255.0f;
+    return base*mix(float3(0.25f,0.45f,0.22f),float3(1.76f,1.62f,1.46f),tint);
+}
+static float3 scan(texture2d<float> atlas,float2 uv,int index,float footprint) {
+    constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
+    float2 tiled=abs(fract(0.5f*uv)*2.0f-1.0f);
+    float2 corner=float2(index&1,index>>1)*0.5f;
+    float lod=clamp(log2(max(1.0f,footprint*540.0f)),0.0f,4.0f);
+    return atlas.sample(s,corner+0.012f+tiled*0.476f,level(lod)).rgb;
+}
+static float joint(float2 uv,float2 pitch,float width,float pixels) {
+    float2 edge=abs(fract(uv+0.5f)-0.5f)*pitch;
+    float2 aa=float2(max(pixels,0.005f));
+    float2 mask=1.0f-smoothstep(width-aa*0.5f,width+aa*0.5f,edge);
+    return max(mask.x*min(1.0f,width*2.0f/aa.x),mask.y*min(1.0f,width*2.0f/aa.y));
+}
+static float3 finishColor(float3 p, float3 n,Part part,texture2d<float> atlas,texture2d<float> customMap,texture2d<float> grounds,float pixels) {
+    int pattern=int(part.texture.x);
+    float3 base=linear(part.color.xyz);
+    if(pattern==0 && part.finish.x<0.64f) return base;
+    float2 sc=part.texture.zw;
+    float3 q=p-part.offset.xyz;
+    float3 local=float3(dot(q.xy,sc.yx),dot(q.xy,float2(-sc.x,sc.y)),q.z);
+    float3 direction=abs(float3(dot(n.xy,sc.yx),dot(n.xy,float2(-sc.x,sc.y)),n.z));
+    float2 plane=direction.z>max(direction.x,direction.y) ? local.xy :
+                 (direction.x>direction.y ? local.yz : local.xz);
+    float2 rotation=part.grain.xy;
+    float2 mm=float2(dot(plane,rotation.yx),dot(plane,float2(-rotation.x,rotation.y)));
+    float repeatWidth=part.texture.y;
+    if(pattern==0) {
+        float plaster=0.975f+0.016f*noise(mm/110.0f)+0.018f*noise(mm/15.0f)+0.016f*noise(mm/3.5f);
+        return base*plaster;
+    }
+    float2 uv=mm/repeatWidth;
+    if(pattern==12) {
+        constexpr sampler photo(coord::normalized,address::mirrored_repeat,filter::linear,mip_filter::linear);
+        uv.y*=(float)customMap.get_width()/float(customMap.get_height());
+        return base*customMap.sample(photo,uv+0.5f,level(max(0.0f,log2(max(0.001f,pixels*float(customMap.get_width())/repeatWidth))))).rgb;
+    }
+    if(pattern==23)return base;
+    if(pattern>=13) {
+        float fine=1-smoothstep(2.0f,18.0f,pixels);
+        float mineral=0.85f+0.16f*noise(mm/179)+0.13f*noise(mm/23)+fine*0.21f*(noise(mm/3)-0.5f);
+        if(pattern==13 || pattern==14 || pattern==21 || pattern==22) {
+            int i=pattern==13?0:(pattern==14?1:(pattern==22?2:3));
+            float3 average[4]={float3(0.10565f,0.13681f,0.02274f),float3(0.20294f,0.06995f,0.03001f),
+                               float3(0.47644f,0.39884f,0.32243f),float3(0.56822f,0.45122f,0.33378f)};
+            float2 g=uv+float2(0.132f,part.grain.z);
+            float lod=pixels/repeatWidth;
+            float3 sampleColor=scan(grounds,g,i,lod);
+            if(i==0){
+                float2 rotated=float2(dot(g,float2(0.72f,-0.49f)),dot(g,float2(0.49f,0.72f)));
+                sampleColor=mix(sampleColor,scan(grounds,rotated,i,lod*0.87f),0.43f);
+            }
+            float3 grain=clamp(sampleColor/average[i],0.08f,3.9f);
+            float brightness=dot(grain,float3(0.24f,0.66f,0.10f));
+            float3 detail=mix(float3(brightness),grain,i==0?0.40f:0.74f);
+            float tone=(i==0 ? 0.76f+0.28f*noise(uv*0.43f)+0.16f*noise(uv*1.17f) : mineral);
+            return base*tone*mix(float3(1),detail,i==3?0.62f:0.85f);
+        }
+        if(pattern==15||pattern==18||pattern==20){
+            float2 pitch=float2(repeatWidth,repeatWidth*(pattern==15?0.32f:(pattern==20?0.67f:0.54f)));
+            float2 cells=mm/pitch;
+            cells.x+=0.5f*fmod(abs(floor(cells.y)),2.0f);
+            float variation=mix(0.70f,1.16f,hash2(floor(cells)));
+            float3 grout=pattern==15?float3(0.36f,0.33f,0.28f):base*0.19f;
+            float lip=pattern==20?0.59f+0.45f*smoothstep(0.0f,0.16f,fract(cells.y)):1.0f;
+            return mix(base*mineral*variation*lip,grout,joint(cells,pitch,pattern==20?2.3f:4.3f,pixels));
+        }
+        if(pattern==16){
+            float board=floor(uv.y);
+            float3 grain=scan(atlas,mm/1850+hash2(float2(board,2)),0,pixels/1850)/float3(0.54f,0.35f,0.20f);
+            float shadow=0.45f+0.55f*smoothstep(0.0f,0.13f,1-fract(uv.y));
+            return base*(0.95f+0.09f*hash2(float2(board,12)))*mix(float3(1),grain,0.32f)*shadow;
+        }
+        if(pattern==17){
+            float rib=abs(uv.x-round(uv.x))*repeatWidth;
+            float seam=(1-smoothstep(3.5f,6.0f+pixels,rib))*min(1.0f,8/max(0.1f,pixels));
+            return base*mineral*mix(1.0f,0.33f,seam);
+        }
+        if(pattern==19){
+            if(part.extent.w<0 && q.z< -part.extent.w - part.extent.z){
+                return float3(0.18f,0.103f,0.052f)*mineral*(0.71f+0.55f*noise(mm*float2(0.16f,0.01f)));
+            }
+            float shade=0.44f+0.76f*noise(uv*0.4f)+0.48f*noise(uv*0.12f);
+            float2 cells=uv*1.74f;
+            shade*=1+(hash2(floor(cells))-0.5f)*0.73f*(1-smoothstep(10.0f,44.0f,pixels));
+            return base*shade;
+        }
+    }
+    if(pattern==3) return base*scan(atlas,uv+float2(0.53f,0.41f),2,pixels/repeatWidth)/float3(0.806f,0.78f,0.752f);
+    if(pattern==4) return base*scan(atlas,uv+0.61f,3,pixels/repeatWidth)/float3(0.063f,0.067f,0.074f);
+    if(pattern==7 || pattern==8) {
+        float2 pitch=float2(repeatWidth,pattern==7?0.48f*repeatWidth:repeatWidth);
+        float2 tiles=mm/pitch;
+        if(pattern==7) tiles.x+=0.5f*fmod(abs(floor(tiles.y)),2.0f);
+        float variation=mix(0.91f,1.09f,hash2(floor(tiles)));
+        return mix(base*variation,float3(0.31f,0.33f,0.35f),joint(tiles,pitch,pattern==7 ? 1.6f:2.3f,pixels));
+    }
+    if(pattern==9 || pattern==10) {
+        float speckle=0.86f+0.12f*noise(uv*5)+0.08f*noise(uv*45)+0.08f*noise(uv*315);
+        if(pattern==9) return base*speckle;
+        float2 tile=uv*23;
+        float2 ij=floor(tile);
+        float r=hash2(ij);
+        float2 chip=fract(tile)-float2(mix(0.29f,0.71f,r),mix(0.28f,0.72f,hash2(ij+41)));
+        float d=max(length(chip),abs(dot(chip,float2(1.3f,0.7f))));
+        float tint=mix(0.2f,1.45f,hash2(ij*3.1f));
+        return base*mix(speckle,tint,1.0f-smoothstep(0.27f*r,0.27f*r+0.05f,d));
+    }
+    bool dark=pattern==2 || pattern==6;
+    float seam=0,variation=1;
+    uv+=float2(0.11f,part.grain.z);
+    if(pattern==5 || pattern==6) {
+        float2 pitch=float2(repeatWidth,repeatWidth/8.0f);
+        float2 boards=mm/pitch;
+        boards.x+=floor(boards.y)*0.3333333f;
+        float r=hash2(floor(boards));
+        variation=mix(0.80f,1.18f,r);
+        seam=joint(boards,pitch,0.95f,pixels);
+        uv+=float2(r,3.0f*r);
+    }
+    if(pattern==11) {
+        // Integer diagonals partition the plane into perpendicular
+        // 4:1 boards. The half-open bands agree across negative coordinates.
+        float2 grid=mm*4.0f/repeatWidth;
+        float2 cell=floor(grid);
+        float diagonal=cell.x-cell.y;
+        float stripe=8.0f*floor(diagonal/8.0f);
+        bool horizontal=diagonal-stripe<4.0f;
+        float2 anchor=horizontal?float2(cell.y+stripe,cell.y):float2(cell.x,cell.x-stripe-7);
+        float2 piece=horizontal?(grid-anchor):(grid-anchor).yx;
+        float2 boards=piece*float2(0.25f,1.0f);
+        float r=hash2(anchor+part.grain.z*75.0f);
+        seam=joint(boards,float2(repeatWidth,repeatWidth*0.25f),1.15f,pixels);
+        uv=piece*0.25f+float2(r,r*2.3f);
+        variation=mix(0.77f,1.16f,r);
+    }
+    float3 wood=scan(atlas,uv,dark?1:0,pixels/repeatWidth)/(dark?float3(0.215f,0.078f,0.036f):float3(0.52f,0.26f,0.106f));
+    return base*wood*variation*(1-0.65f*seam);
+}
+
+// Latitude-longitude daylight environment. All lighting calculations operate
+// on linear values. Tone mapping occurs once, at final display or export.
+static float3 orchard(texture2d<float> env,float3 d,float lod) {
+    constexpr sampler s(coord::normalized,s_address::repeat,t_address::clamp_to_edge,
+        filter::linear,mip_filter::linear);
+    float2 uv=float2(atan2(d.y,d.x)/(2*M_PI_F)+0.5f,acos(clamp(d.z,-1.0f,1.0f))/M_PI_F);
+    return env.sample(s,uv,level(lod)).rgb;
+}
+// A ground receiver outside the model prevents the horizon from appearing
+// beneath the edge of an exterior parcel. It is restricted to Garden.
+static float3 landscapeSky(float3 start,float3 d,float3 sky,constant Frame& f){
+    if(d.z>=-0.0001f || dot(f.grounds.rgb,f.grounds.rgb)==0) return sky;
+    float t=(f.grounds.w-start.z)/d.z;
+    if(t<=0) return sky;
+    float2 p=start.xy+d.xy*t-f.center.xy;
+    float outside=length(p)/max(f.light.w,1.0f);
+    float meadow=0.86f+noise(p/1750)*0.26f+noise(p/236)*0.12f+noise(p/16)*0.08f;
+    float3 grass=linear(f.grounds.rgb)*meadow*(0.68f+0.47f*f.light.z);
+    return mix(grass,sky,smoothstep(1.55f,3.3f,outside));
+}
+static float3 photograph(float3 hdr) {
+    // Soft shoulder, desaturating only the brightest highlights.
+    float3 c=max(hdr,0.0f)*float3(0.987f,1,1.029f);
+    c=c*(0.81f+0.30f*smoothstep(0.03f,0.56f,c));
+    float3 toe=c*(c+0.026f)/(c+0.042f);
+    float peak=max(max(toe.x,toe.y),toe.z);
+    if(peak<=0.46f) return toe;
+    float high=1.0f-0.54f*0.54f/(peak+0.08f);
+    return mix(toe*(high/peak),float3(high),1-1/(1+0.17f*(peak-high)));
+}
+static bool insideRoom(float3 p,constant Frame& f) {
+    return all(p.xy >= f.footprint.xy)&&all(p.xy<=f.footprint.zw);
+}
+static float planeDistance(float3 origin,float3 dir,constant Frame& f) {
+    if(abs(dir.z)<1e-6f) return 1e20f;
+    bool roof=dir.z>0;
+    if((roof?f.room.z:f.room.w)<0.5f) return 1e20f;
+    float t=((roof?f.room.y:f.room.x)-origin.z)/dir.z;
+    if(t<=0 || !insideRoom(origin+dir*t,f)) return 1e20f;
+    return t;
+}
+static float2 ceilingStep(constant Frame& f) {
+    float2 span=f.footprint.zw-f.footprint.xy;
+    return span/max(round(span/2250.0f),1.0f);
+}
+static float2 fixtureOffset(float3 p,constant Frame& f) {
+    float2 pitch=ceilingStep(f);
+    return (fract((p.xy-f.footprint.xy)/pitch)-0.5f)*pitch;
+}
+static float3 ceilingRadiance(float3 p,constant Frame& f) {
+    float d=length(fixtureOffset(p,f));
+    float edge=min(min(p.x-f.footprint.x,p.y-f.footprint.y),min(f.footprint.z-p.x,f.footprint.w-p.y));
+    float3 c=float3(0.615f,0.585f,0.525f)*(0.68f+0.32f*smoothstep(0.0f,400.0f,edge));
+    float3 warm=float3(1,0.84f,0.64f);
+    c+=warm*0.13f*exp(-d/190.0f);
+    if(d<68) c=mix(float3(0.19f),c,smoothstep(64.0f,68.0f,d));
+    if(d<56) c=mix(7*warm,c,smoothstep(50.0f,56.0f,d));
+    return c;
+}
+// A presentation-only overhead lighting grid. Smooth inverse-square
+// attenuation with a broad emitter keeps lit walls readable while walking.
+static float3 downlights(float3 p,float3 n,constant Frame& f) {
+    if(f.room.z<0.5f || p.z>=f.room.y || !insideRoom(p,f)) return float3(0);
+    float2 step=ceilingStep(f);
+    float3 v=float3(-fixtureOffset(p,f),f.room.y-p.z);
+    float sum=0;
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+        float3 l=v+float3(float2(i,j)*step,0);
+        if(!insideRoom(p+l,f)) continue;
+        float l2=dot(l,l);
+        float w=saturate(dot(n,l)*rsqrt(max(l2,1.0f)));
+        sum+=w*l.z*rsqrt(max(l2,1.0f))*1.3e6f/(l2+630000.0f);
+    }
+    return sum*float3(1,0.865f,0.696f)*f.sky.w;
+}
+static float3 rotateIn(float3 v,float2 sc) {
+    return float3(dot(v.xy,sc.yx),dot(v.xy,float2(-sc.x,sc.y)),v.z);
+}
+static float3 reliefNormal(float3 p,float3 n,Part part,float pixels) {
+    float2 sc=part.texture.zw;
+    float3 local=rotateIn(p-part.offset.xyz,sc);
+    float3 nn=rotateIn(n,sc);
+    float radius=part.extent.w;
+    if(radius>0 && pixels<radius*4){
+        float3 inset=part.extent.xyz-radius;
+        float3 bevel=local-clamp(local,-inset,inset);
+        if(dot(bevel,bevel)>0.000001f && dot(bevel,nn)>0){
+            nn=normalize(mix(nn,normalize(bevel),1-smoothstep(radius,4*radius,pixels)));
+        }
+    }
+    float3 an=abs(nn);
+    bool horizontal=an.z>max(an.x,an.y);
+    float3 u=(horizontal || an.y>=an.x)?float3(1,0,0):float3(0,1,0);
+    float3 v=horizontal?float3(0,1,0):float3(0,0,1);
+    float3 tangent=u*part.grain.y+v*part.grain.x;
+    float3 bitangent=v*part.grain.y-u*part.grain.x;
+    float2 uv=float2(dot(local,tangent),dot(local,bitangent));
+    uint k=uint(part.texture.x);
+    float2 bump=0;
+    if(k==17){
+        float d=(uv.x/part.texture.y-round(uv.x/part.texture.y))*part.texture.y;
+        bump.x=0.66f*sign(d)*exp(-abs(abs(d)-5.0f)/(2.0f+pixels))*min(1.0f,6/max(0.1f,pixels));
+    }else if(k==13||k==14||k==19||k==22) {
+        float2 st=uv*(k==13?0.25f:0.09f);
+        bump=(float2(noise(st),noise(st+44.0f))-0.5f)*0.67f/(1.0f+pixels*0.063f);
+    }else if(k==15||k==18||k==20||k==16) {
+        float w=part.texture.y;
+        float h=w*(k==15?0.32f:(k==20?0.67f:(k==16?1.0f:0.54f)));
+        float2 cell=uv/float2(w,h);
+        cell.x+=0.5f*fmod(abs(floor(cell.y)),2.0f);
+        float2 d=(cell-round(cell))*float2(w,h);
+        bump=-sign(d)*0.48f*exp(-abs(abs(d)-3.8f)/(1.9f+pixels))*min(1.0f,5/max(0.1f,pixels));
+        if(k==16)bump.x=0;
+    }
+    if(k==7||k==8||k==5||k==6){
+        float w=part.texture.y;
+        float h=k==7?0.48f*w:(k==8?w:w/8);
+        float2 grid=uv/float2(w,h);
+        if(k==7) grid.x+=0.5f*fmod(abs(floor(grid.y)),2.0f);
+        if(k==5||k==6) grid.x+=floor(grid.y)/3.0f;
+        float2 d=(grid-round(grid))*float2(w,h);
+        float2 limit=max(1.0f,pixels)*1.3f;
+        float joint=k==7 || k==8?1.8f:1.1f;
+        bump=-sign(d)*0.38f*(1-smoothstep(float2(0.0f),limit+joint,abs(abs(d)-joint)))*min(1.0f,1.4f/max(pixels,0.0001f));
+    }
+    if(k==1||k==2||k==5||k==6||k==11){
+        float grain=noise(uv*float2(0.005f,0.25f))-0.5f;
+        bump.y+=grain*0.115f/(1.0f+pixels*0.3f);
+    }else if(k==9 || (k==0&&part.finish.x>0.65f)){
+        float2 st=uv*0.6f;
+        bump+=(float2(noise(st),noise(st+120.0f))-0.5f)*0.095f/(1+pixels);
+    }
+    return normalize(applyYaw(nn+tangent*bump.x+bitangent*bump.y,sc));
+}
+
+// Screen-space contact shading. Reconstruct neighbors in the same rebased
+// coordinates as shading, so attenuation remains independent of model units.
+vertex LineIn makeAmbient(uint vid [[vertex_id]],const device MeshVertex *v [[buffer(0)]],
+                          constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    float3 p=modelPosition(v[vid],part);
+    return {clipPosition(p,f),p.z,0};
+}
+static float occlusion(float3 p,float3 n,constant Frame &f,depth2d<float> camera) {
+    if(f.axes.w<0.5f) return 1.0f;
+    constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::nearest);
+    float4 position=clipPosition(p,f);
+    float2 center=position.xy/position.w;
+    float2 radius=float2(f.up.w/f.right.w,1.0f)*0.115f;
+    float sum=0.0f;
+    float2 axis=float2(0.73f,0.68345f);
+    const float far=f.clip.y, near=f.clip.x;
+    float cutoff=0.17f*f.up.w*position.w;
+    for(int i=0;i<20;i++) {
+        axis=float2(-0.7373689f*axis.x-0.6754903f*axis.y,0.6754903f*axis.x-0.7373689f*axis.y);
+        float u=(float(i)+1.3f)/21.0f;
+        float2 ndc=center+axis*radius*(0.02f+u*u);
+        float z=camera.sample(s,ndc*float2(0.5f,-0.5f)+0.5f);
+        float eyeDistance=far*near/max(0.000001f,far-z*(far-near));
+        bool perspective=f.clip.z>0.5f;
+        float depth=perspective ? f.eye.w-eyeDistance : (1.0f-2.0f*z)*far;
+        float w=perspective ? eyeDistance/f.eye.w : 1.0f;
+        float3 q=f.eye.xyz*depth+w*(f.right.xyz*ndc.x*f.right.w+f.up.xyz*ndc.y*f.up.w);
+        float3 delta=q-p;
+        float d=max(0.000001f,length(delta));
+        float contribution=saturate(dot(n,delta)/d-0.105f)*(1-smoothstep(0.0f,cutoff,d));
+        if(z<0.999999f && max(abs(ndc.x),abs(ndc.y))<1.0f) sum+=contribution;
+    }
+    return max(0.28f,1.0f-0.117f*sum);
+}
+
+// Sorted, depth-tested glass in the movement pass. The stationary integrator
+// instead traces both interfaces of the actual solid.
+fragment float4 glazing(SurfaceIn in [[stage_in]],constant Frame& f [[buffer(1)]],
+                         constant Part& part [[buffer(2)]],texture2d<float> garden [[texture(4)]]){
+    float3 n=normalize(in.n);
+    float3 v=f.clip.z>0.5f ? normalize(f.eye.xyz*f.eye.w-in.p) : f.eye.xyz;
+    float3 r=reflect(-v,n);
+    float3 env=f.options.y==3.0f ? orchard(garden,r,1.65f)*f.sky.rgb*1.65f:studio(r,0.14f);
+    float f0=0.086f+0.81f*powr(1-saturate(dot(v,n)),4.7f);
+    float3 c=linear(part.color.rgb);
+    float alpha=f0+0.37f*(1-min(c.x,min(c.y,c.z)));
+    float3 result=photograph(env*f.options.w)*c;
+    if(part.offset.w>0.5f) {alpha+=0.22f;result=mix(result,float3(0.07f,0.47f,1.0f),0.46f);}
+    return float4(result,saturate(alpha));
+}
+fragment float4 shade(SurfaceIn in [[stage_in]],bool front [[front_facing]],
+                      constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]],
+                      constant PanelLamp *lamps [[buffer(5)]],
+                      depth2d<float> map [[texture(0)]],texture2d<float> atlas [[texture(1)]],
+                      depth2d<float> camera [[texture(2)]],texture2d<float> customMap [[texture(3)]],texture2d<float> garden [[texture(4)]],
+                      texture2d<float> grounds [[texture(5)]]) {
+    if(in.p.z>f.clip.w) discard_fragment();
+    float3 n=normalize(in.n);
+    float3 v=f.clip.z>0.5f ? normalize(f.eye.xyz*f.eye.w-in.p) : f.eye.xyz;
+    if (dot(n,v)<0) n=-n;
+    float rough=clamp(part.finish.x,0.055f,1.0f);
+    float metal=part.color.w;
+    float pixels=max(0.00001f,min(length(fwidth(in.p)),0.01f*f.up.w)*0.66f);
+    float3 c=finishColor(in.p,n,part,atlas,customMap,grounds,pixels);
+    c=plantColor(in.p,c,linear(part.color.rgb),in.face);
+    n=reliefNormal(in.p,n,part,pixels);
+    float3 f0=mix(float3(0.04f),c,metal), diffuse=c*(1-metal);
+    float3 r=normalize(reflect(-v,n)+0.36f*(in.p-f.center.xyz)/f.light.w);
+    float nv=saturate(dot(n,v));
+    float lit=visibility(in.p+n*f.light.w*0.0004f,f,map);
+    bool hasRoof=f.room.z>0.5f;
+    if(planeDistance(in.p,f.light.xyz,f)<1e19f) lit=0;
+    float3 reflected=studio(r,rough);
+    float3 fill=f.sky.xyz*(0.39f+0.17f*n.z);
+    if(f.options.y==3.0f) {
+        reflected=mix(studio(r,rough),orchard(garden,r,2.5f+rough*5.5f)*1.95f,0.77f);
+        if(hasRoof && planeDistance(in.p,r,f)<1e19f) reflected=float3(0.64f,0.62f,0.58f);
+    }
+    if(hasRoof) fill=float3(0.40f,0.41f,0.43f)*(0.85f+0.12f*n.z);
+    float3 ambient=diffuse*(fill+downlights(in.p,n,f))+reflected*fresnel(f0,nv)*(1-0.35f*rough);
+    float3 direct=lobe(n,v,f.light.xyz,f0,diffuse,max(rough,0.16f),f.sun.rgb)*lit;
+    direct+=lobe(n,v,normalize(float3(0.74f,0.3f,0.45f)),f0,diffuse,max(rough,0.32f),float3(0.45f,0.54f,0.65f));
+    for(uint j=0;j<uint(f.axes.z);j++) direct+=panelLighting(in.p,n,v,f0,diffuse,rough,lamps[j]);
+    if(in.n.z< -0.995f)direct+=part.lamp.rgb;
+    float ao=occlusion(in.p,n,f,camera);
+    float3 color=photograph((ambient*(0.83f+lit*0.17f)*ao+direct*mix(0.47f,1.0f,ao))*f.options.w);
+    if(!front && (in.face&0xc0000000u)==0) color=mix(color,float3(0.55f,0.24f,0.085f),0.4f);
+    if(part.offset.w>0.5f) color=mix(color,float3(0.10f,0.50f,0.95f),0.105f);
+    if(float(in.face)==part.finish.y) color=mix(color,float3(0.035f,0.50f,1.0f),0.50f);
+    return float4(color,1);
+}
+vertex LineIn makeEdge(uint vid [[vertex_id]],const device Guide *v [[buffer(0)]],
+                       constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    float3 p=float3(v[vid].position)+part.offset.xyz;
+    float4 pos=clipPosition(p,f);
+    pos.z-=pos.w*(f.clip.z>0.5f?0.000003f:0.00015f);
+    return {pos,p.z,v[vid].edge};
+}
+fragment float4 drawEdge(LineIn in [[stage_in]],constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    if(in.z>f.clip.w) discard_fragment();
+    if (float(in.edge)==part.finish.z) return float4(1,0.61f,0.06f,1);
+    if(part.offset.w>0.5f) return float4(0.045f,0.56f,1,1);
+    bool white=f.options.y==1.0f;
+    return part.finish.w>0.5f ? (white?float4(0.03f,0.06f,0.16f,1):float4(0.58f,0.8f,1,1))
+                              : float4(0.008f,0.015f,0.025f,1);
+}
+vertex PointIn makeMarker(constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    return {clipPosition(part.marker.xyz,f),15.0f};
+}
+fragment float4 drawMarker(float2 c [[point_coord]]) {
+    float d=length(c-0.5f);
+    if (d>0.5f) discard_fragment();
+    return d>0.35f?float4(1):float4(1,0.46f,0.02f,1);
+}
+
+vertex Background makeBackground(uint i [[vertex_id]]) {
+    float2 p=float2(i==1?3.0f:-1.0f,i==2?3.0f:-1.0f);
+    return {float4(p,0.99999f,1),p};
+}
+static float gridLine(float2 p) {
+    float2 edge=abs(fract(p+0.5f)-0.5f)/max(fwidth(p),float2(0.00001f));
+    return 1.0f-saturate(min(edge.x,edge.y));
+}
+fragment float4 drawBackground(Background in [[stage_in]], constant Frame &f [[buffer(1)]],
+                               depth2d<float> map [[texture(0)]],texture2d<float> garden [[texture(4)]]) {
+    float2 uv=in.uv;
+    float fade=exp(-0.85f*dot(uv-float2(0,0.25f),uv-float2(0,0.25f)));
+    bool paper=f.options.y==1.0f;
+    float3 c=mix(float3(0.065f,0.085f,0.116f),float3(0.16f,0.20f,0.262f),fade);
+    if (paper) c=mix(float3(0.82f,0.85f,0.89f),float3(0.97f,0.98f,1),fade);
+    if (f.options.y==2.0f) c=mix(float3(0.22f,0.25f,0.30f),float3(0.44f,0.49f,0.56f),fade);
+    float3 d=f.right.xyz*uv.x*f.right.w+f.up.xyz*uv.y*f.up.w;
+    float3 eye=f.eye.xyz*f.eye.w;
+    float3 ray=(f.clip.z>0.5f?d:float3(0))-eye;
+    float3 start=(f.clip.z>0.5f?eye:d);
+    float plane=planeDistance(start,ray,f);
+    if(plane<1e19f) {
+        float3 p=start+plane*ray;
+        float3 c=ray.z>0?ceilingRadiance(p,f):float3(0.34f,0.30f,0.27f)*(0.75f+downlights(p,float3(0,0,1),f));
+        return float4(photograph(c*f.options.w),1);
+    }
+    if (f.options.y==3.0f) {
+        float3 d=normalize(ray);
+        float3 exterior=orchard(garden,d,0.4f)*1.55f*f.sky.xyz;
+        return float4(photograph(landscapeSky(start,d,exterior,f)*f.options.w),1);
+    }
+    float t=(f.floor.z-start.z)/(abs(ray.z)<0.000001f?0.000001f:ray.z);
+    float3 p=start+t*ray;
+    float2 q=(p.xy+f.floor.xy)/f.floor.w;
+    float grid=0.52f*gridLine(q)+0.22f*gridLine(q*5.0f);
+    float2 axis=1.0f-saturate(abs(p.xy+f.axes.xy)/max(fwidth(p.xy)*1.45f,float2(0.00001f)));
+    float facing=smoothstep(0.02f,0.27f,abs(ray.z)/f.eye.w);
+    float weight=exp(-0.41f*dot(p,p)/(f.up.w*f.up.w))*facing;
+    if (f.clip.z>0.5f && t<0) weight=0;
+    if (f.options.x>0.5f) {
+        c=mix(c,paper?float3(0.30f,0.36f,0.49f):float3(0.50f,0.59f,0.73f),grid*weight*0.59f);
+        c=mix(c,float3(0.95f,0.31f,0.32f),axis.y*weight*0.80f);
+        c=mix(c,float3(0.19f,0.74f,0.62f),axis.x*weight*0.80f);
+    }
+    if (f.eye.z>0.05f && (f.clip.z<0.5f || t>0)) c*=0.72f+0.28f*visibility(p,f,map);
+    return float4(linear(c),1);
+}
+
+
+// Horizontal cut. Project the portion above the cut onto its plane and
+// accumulate signed crossings in the stencil. A through bore has winding 0.
+vertex LineIn makeWinding(uint vid [[vertex_id]],const device MeshVertex *v [[buffer(0)]],
+                          constant Frame &f [[buffer(1)]],constant Part &part [[buffer(2)]]) {
+    float3 p=float3(v[vid].position)+part.offset.xyz;
+    return {clipPosition(float3(p.xy,f.clip.w),f),p.z,0};
+}
+fragment void countCrossings(LineIn in [[stage_in]],constant Frame &f [[buffer(1)]]) {
+    if(in.z<=f.clip.w) discard_fragment();
+}
+vertex Background makeCap(uint i [[vertex_id]],constant Frame &f [[buffer(1)]]) {
+    float2 corner=float2((i & 1u)?1.0f:-1.0f,(i & 2u)?1.0f:-1.0f);
+    float2 q=f.center.xy+corner*f.light.w;
+    return {clipPosition(float3(q,f.clip.w),f),q+f.floor.xy};
+}
+fragment float4 shadeCap(Background in [[stage_in]],constant Frame &f [[buffer(1)]]) {
+    float phase=(in.uv.x+in.uv.y)*5.0f/f.floor.w;
+    float stripe=1-saturate(abs(fract(phase+0.5f)-0.5f)/max(0.001f,fwidth(phase)));
+    return float4(mix(float3(0.79f,0.39f,0.13f),float3(0.42f,0.15f,0.045f),stripe*0.8f),1);
+}

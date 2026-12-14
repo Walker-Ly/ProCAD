@@ -1,0 +1,9 @@
+Sheet,View,Ref,Item,Measure,Symbol,Unit,Net,Perimeter (m),Allowance %,With allowance,Unit price USD,Extended USD,Layer visible
+"Q-101",Floor plan,1,"Oak flooring",Polygon area,,m²,19.125,19.0,8.0,20.655,48.0,991.44,Yes
+"Q-101",Floor plan,2,"Crown molding",Linear run,,m,7.8,,10.0,8.58,9.5,81.51,Yes
+"Q-101",Floor plan,3,"Recessed light",Item count,Light,ea,4.0,,0.0,4.0,57.25,229,Yes
+"Q-101",Floor plan,4,"Water point",Item count,Water,ea,2.0,,0.0,2.0,,,Yes
+"Q-101",Floor plan,5,"Outlet",Item count,Outlet,ea,3.0,,0.0,3.0,12.5,37.5,Yes
+Priced subtotal,,,,,,,,,,,,1339.45,
+Unpriced items,,1,,,,,,,,,,,
+Manual 2D quantities only. Overlaps and repeated sheets count separately. Labor and tax excluded.,,,,,,,,,,,,,

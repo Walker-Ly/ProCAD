@@ -1,0 +1,387 @@
+// Radiance. Compiled with ProVision's shared material and camera code.
+// The ray accelerator sees the same fine display boundary as the live view.
+// Integration and filtering happen in linear scene-referred light.
+#include <metal_raytracing>
+using namespace raytracing;
+
+struct Capture {
+    Frame frame;
+    uint sampleIndex;
+    uint bounces;
+    float sceneEpsilon;
+    uint rowOffset;
+    uint glass;
+};
+
+static uint pcg(thread uint &state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+static float random1(thread uint &s) { return float(pcg(s)>>8)*0x1p-24f; }
+static float2 random2(thread uint &s) {
+    float a = random1(s), b = random1(s);
+    return float2(a,b);
+}
+static float2 disk(float2 u) {
+    float phi = (2*M_PI_F)*u.y;
+    return sqrt(u.x)*float2(cos(phi),sin(phi));
+}
+static float3x3 orthonormal(float3 n) {
+    float3 axis = abs(n.z)<0.98f ? float3(0,0,1) : float3(1,0,0);
+    float3 x=normalize(cross(axis,n));
+    return float3x3(x,cross(n,x),n);
+}
+static float3 cosineRay(float3 n,float2 u) {
+    float2 xy=disk(u);
+    return orthonormal(n)*float3(xy,sqrt(max(0.0f,1-u.x)));
+}
+// Sample an isotropic GGX distribution of *visible* microfacet normals.
+// Stretch view into the hemisphere, sample its projected disk, then unstretch.
+static float3 microfacet(float3 normal,float3 v,float alpha,float2 u) {
+    float3x3 T=orthonormal(normal);
+    float3 view=transpose(T)*v;
+    float3 vh=normalize(float3(view.xy*alpha,max(0.001f,view.z)));
+    float3 e1=dot(vh.xy,vh.xy)>1.e-9f ? normalize(float3(-vh.y,vh.x,0)) : float3(1,0,0);
+    float3 e2=cross(vh,e1);
+    float2 point=disk(u);
+    point.y=mix(sqrt(max(0.0f,1-point.x*point.x)),point.y,0.5f*(1+vh.z));
+    float3 nh=point.x*e1+point.y*e2+sqrt(max(0.0f,1-dot(point,point)))*vh;
+    return T*normalize(float3(nh.xy*alpha,max(0.00001f,nh.z)));
+}
+static float smith(float cosine,float alpha) {
+    float k=alpha*alpha;
+    return (2*cosine)/max(1.e-6f,cosine+sqrt(k+(1-k)*cosine*cosine));
+}
+static bool blocked(primitive_acceleration_structure accel,float3 p,float3 d,float maxD,
+                    constant Capture &c,const device MeshVertex *vertices,
+                    const device uint *indices,const device Part *parts) {
+    intersector<triangle_data> q;
+    q.accept_any_intersection(c.glass==0);
+    float minD=c.sceneEpsilon;
+    for(int layer=0;layer<12 && minD<maxD;layer++) {
+        ray r(p-c.frame.center.xyz,d,minD,maxD);
+        auto hit=q.intersect(r,accel);
+        if(hit.type==intersection_type::none) return false;
+        if(c.glass==0)return true;
+        uint obj=vertices[indices[3*hit.primitive_id]].face&0x1fffu;
+        if(parts[obj].texture.x!=23)return true;
+        minD=hit.distance+2*c.sceneEpsilon;
+    }
+    return minD<maxD;
+}
+static float3 backgroundColor(float2 uv,constant Frame& f){
+    float fade=exp(-0.85f*dot(uv-float2(0,0.25f),uv-float2(0,0.25f)));
+    float3 c=mix(float3(0.065f,0.085f,0.116f),float3(0.16f,0.20f,0.262f),fade);
+    if (f.options.y==1.0f) c=mix(float3(0.82f,0.85f,0.89f),float3(0.97f,0.98f,1),fade);
+    if (f.options.y==2.0f) c=mix(float3(0.22f,0.25f,0.30f),float3(0.44f,0.49f,0.56f),fade);
+    return linear(c);
+}
+static float3 worldRadiance(float3 dir,constant Frame& f,texture2d<float> garden,float blur) {
+    if(f.options.y==3.0f) return orchard(garden,dir,blur)*f.sky.rgb*1.6f;
+    float3 soft=studio(dir,0.22f);
+    float3 horizon=mix(float3(0.33f,0.30f,0.29f),float3(0.76f,0.85f,1.0f),saturate(0.5f+0.65f*dir.z));
+    return mix(horizon,soft,0.5f)*f.sky.rgb;
+}
+static float3 primaryOrigin(float2 uv,constant Frame& f) {
+    return f.clip.z>0.5f ? f.eye.xyz*f.eye.w :
+        f.right.xyz*(uv.x*f.right.w)+f.up.xyz*(uv.y*f.up.w)+f.eye.xyz*f.clip.y;
+}
+static float3 primaryDirection(float2 uv,constant Frame& f) {
+    return f.clip.z>0.5f ? normalize(f.right.xyz*(uv.x*f.right.w)+f.up.xyz*(uv.y*f.up.w)-f.eye.xyz*f.eye.w) :
+        -f.eye.xyz;
+}
+
+kernel void integrate(constant Capture& c [[buffer(0)]],
+    primitive_acceleration_structure accel [[buffer(1)]],
+    const device MeshVertex *vertices [[buffer(2)]],const device uint *indices [[buffer(3)]],
+    const device Part *parts [[buffer(4)]],
+    constant PanelLamp *lamps [[buffer(5)]],
+    texture2d<float,access::read_write> sum [[texture(0)]],
+    texture2d<float,access::read_write> geometry [[texture(1)]],
+    texture2d<float,access::read_write> albedo [[texture(2)]],
+    texture2d<float> atlas [[texture(3)]],texture2d<float> garden [[texture(4)]],
+    array<texture2d<float>,16> customMaps [[texture(5)]],texture2d<float> grounds [[texture(21)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    gid.y+=c.rowOffset;
+    if(gid.x>=sum.get_width() || gid.y>=sum.get_height()) return;
+    constant Frame& f=c.frame;
+    float2 dims=float2(sum.get_width(),sum.get_height());
+    uint seed=(gid.x+gid.y*sum.get_width())*22307u+1199u;
+    float2 jitter=c.sampleIndex==0?float2(0.5f):fract(random2(seed)+float(c.sampleIndex)*float2(0.754877666f,0.569840296f));
+    float2 uv=(float2(gid)+jitter)/dims*float2(2,-2)+float2(-1,1);
+    float3 origin=primaryOrigin(uv,f);
+    float3 dir=primaryDirection(uv,f);
+    float3 radiance=0,weight=1;
+    float3 firstColor=1,firstNormal=0;
+    float firstDepth=0,identity=0;
+
+    float eps=c.sceneEpsilon;
+    float2 sunSample=fract(random2(seed)+float(c.sampleIndex)*float2(0.61803399f,0.41421356f));
+    float2 diffuseSample=fract(random2(seed)+float(c.sampleIndex)*float2(0.81917251f,0.67104361f));
+    seed ^= (c.sampleIndex+1u)*1517237u;
+    intersector<triangle_data> tracer;
+    float through=0;
+    for(uint bounce=0,segment=0;bounce<c.bounces && segment<c.bounces+12;segment++) {
+        float primaryNear=(segment==0 && f.clip.z>0.5f) ? f.clip.x/max(0.001f,dot(-dir,f.eye.xyz)) : eps;
+        float plane=planeDistance(origin,dir,f);
+        ray r(origin-f.center.xyz,dir,primaryNear,1.0e12f);
+        auto hit=tracer.intersect(r,accel);
+        bool missed=hit.type==intersection_type::none;
+        if(plane<1e19f && (missed || plane<hit.distance)) {
+            float3 p=origin+plane*dir;
+            float3 color=dir.z>0?ceilingRadiance(p,f):float3(0.34f,0.30f,0.27f)*(0.75f+downlights(p,float3(0,0,1),f));
+            // Light sources are sampled explicitly below. Indirect paths
+            // see the diffuse ceiling, avoiding a second emitter estimate.
+            if (bounce>0 && dir.z>0) color=min(color,float3(0.70f,0.68f,0.64f));
+            if(bounce==0){firstDepth=through+plane;firstNormal=float3(0,0,dir.z>0?-1:1);firstColor=color;}
+            radiance+=weight*color;
+            break;
+        }
+        if(missed) {
+            float3 sky=worldRadiance(dir,f,garden,bounce==0?0.3f:1.0f);
+            if(bounce==0 && f.options.y==3.0f) sky=landscapeSky(origin,dir,sky,f);
+            if(bounce==0 && f.options.y!=3.0f) {
+                // A virtual matte sweep receives soft shadows for isolated products.
+                float occluded=0;
+                if(dir.z< -0.001f && origin.z>f.floor.z && f.options.z>0.5f) {
+                    float3 at=origin+dir*((f.floor.z-origin.z)/dir.z);
+                    float3 source=normalize(f.light.xyz+orthonormal(f.light.xyz)*float3(disk(sunSample)*max(0.065f,f.sun.w),0));
+                    if(blocked(accel,at,source,1.e11f,c,vertices,indices,parts)) occluded+=0.23f;
+                    if(blocked(accel,at,cosineRay(float3(0,0,1),diffuseSample),f.light.w*0.37f,c,vertices,indices,parts)) occluded+=0.40f;
+                }
+                float3 bg=backgroundColor(uv,f)*(1-occluded);
+                sky=bg/max(0.1f,1.0f-0.85f*bg);
+            }
+            radiance+=weight*sky;
+            if(bounce==0 && f.options.y==3.0f) firstColor=sky;
+            break;
+        }
+        uint tri=hit.primitive_id*3;
+        MeshVertex a=vertices[indices[tri]], b=vertices[indices[tri+1]], d=vertices[indices[tri+2]];
+        uint object=a.face&0x1fffu;
+        Part part=parts[object];
+        float2 bary=hit.triangle_barycentric_coord;
+        float3 p=origin+dir*hit.distance;
+        float3 g=normalize(cross(float3(b.position)-a.position,float3(d.position)-a.position));
+        float3 n=normalize(float3(a.normal)*(1-bary.x-bary.y)+float3(b.normal)*bary.x+float3(d.normal)*bary.y);
+        float3 v=-dir;
+        bool entering=dot(g,v)>=0;
+        if(!entering) g=-g;
+        if(part.texture.x==23.0f) {
+            // Air ↔ soda-lime glass. Schlick sampling and Snell refraction
+            // with total internal reflection, no path splitting. Offset
+            // from the true geometric normal to avoid self-intersection.
+            float eta=entering?1/1.52f:1.52f;
+            float3 t=refract(dir,g,eta);
+            float cosine=entering?saturate(dot(v,g)):saturate(dot(-t,g));
+            float probability=0.04258f+0.95742f*powr(1-cosine,5.0f);
+            if(dot(t,t)<0.5f || random1(seed)<probability){
+                dir=reflect(dir,g);
+                origin=p+g*eps;
+            }else{
+                dir=normalize(t);
+                origin=p-g*eps;
+                if(!entering) weight*=pow(max(linear(part.color.rgb),float3(0.001f)),float3(hit.distance/12.0f));
+            }
+            if(bounce==0)through+=hit.distance;
+            continue;
+        }
+        if(dot(n,g)<0) n=-n;
+        float pixels=2*f.up.w/dims.y;
+        if(f.clip.z>0.5f) pixels*=max(0.03f,hit.distance/f.eye.w);
+        if(bounce>0) pixels*=2.2f;
+        float3 base=clamp(finishColor(p,n,part,atlas,customMaps[uint(part.grain.w)],grounds,pixels),0.002f,0.975f);
+        base=plantColor(p,base,linear(part.color.rgb),a.face);
+        if(bounce==0) {
+            // 8,192 distinct normal binary16 values, retained when the
+            // albedo buffer is written as rgba16Float.
+            identity=float(as_type<half>(ushort(0x0400u+object)));
+            firstDepth=through+hit.distance;
+            firstNormal=n;
+            firstColor=base;
+        }
+        if(part.lamp.w>0 && g.z< -0.999f) {
+            if(bounce==0) radiance+=weight*part.lamp.rgb;
+            break;
+        }
+        n=reliefNormal(p,n,part,pixels);
+        if(dot(n,v)<0.01f) n=g;
+        float rough=clamp(part.finish.x,0.065f,1.0f);
+        float metallic=part.color.w;
+        float3 f0=mix(float3(0.042f),base,metallic);
+        float3 diffuse=base*(1-metallic);
+        float3 at=p+g*eps;
+        float3 light=normalize(f.light.xyz+orthonormal(f.light.xyz)*float3(disk(sunSample)*f.sun.w,0));
+        if(dot(n,light)>0 && dot(g,light)>0 &&
+           (f.options.z<0.5f || (planeDistance(at,light,f)>1e19f && !blocked(accel,at,light,1.0e11f,c,vertices,indices,parts)))) {
+            radiance+=weight*min(lobe(n,v,light,f0,diffuse,max(rough,0.13f),f.sun.rgb),float3(12));
+        }
+        if(f.room.z>0.5f && insideRoom(p,f) && p.z<f.room.y) {
+            // Sample one of the four nearest downlights, with a PDF
+            // proportional to its solid angle at this surface.
+            float2 step=ceilingStep(f);
+            float2 tile=(p.xy-f.footprint.xy)/step-0.5f;
+            float2 ij=floor(tile);
+            float3 lights[4];float probs[4];float total=0;
+            for(int k=0;k<4;k++){
+                float2 q=f.footprint.xy+(ij+0.5f+float2(k&1,k>>1))*step;
+                lights[k]=float3(q,f.room.y)-p;
+                probs[k]=insideRoom(float3(q,f.room.y),f)?1/(dot(lights[k],lights[k])+65000.0f):0;
+                total+=probs[k];
+            }
+            if(total>0) {
+                float choose=random1(seed)*total;
+                int which=0;
+                while(which<3 && choose>=probs[which]){choose-=probs[which];which++;}
+                float3 delta=lights[which]+float3(disk(random2(seed))*70,0);
+                float len=length(delta);
+                float3 l=delta/len;
+                if(dot(n,l)>0 && dot(g,l)>0 && !blocked(accel,at,l,len,c,vertices,indices,parts)){
+                    float power=1.7e6f*max(0.0f,l.z)/(len*len+510000.0f)*(total/max(probs[which],1e-15f));
+                    float3 warm=float3(1,0.89f,0.76f)*f.sky.w;
+                    radiance+=weight*min(lobe(n,v,l,f0,diffuse,max(rough,0.32f),warm*power),float3(5.0f));
+                }
+            }
+        }
+        // Reservoir sampling chooses one emitter from all bounded underside
+        // sources. Its weight includes a bound on projected solid angle.
+        // The resulting direct-light sample needs only one shadow ray.
+        float lampSum=0,lampChoice=0;
+        uint selected=0;
+        for(uint j=0;j<uint(f.axes.z);j++) {
+            PanelLamp source=lamps[j];
+            float3 vto=source.center.xyz-at;
+            if(vto.z<=0.0f) continue;
+            float2 x=source.axes.xy;
+            float2 y=float2(-x.y,x.x);
+            float2 xy=source.axes.zw;
+            float3 nearest=vto-float3(x*clamp(dot(vto.xy,x),-xy.x,xy.x)+y*clamp(dot(vto.xy,y),-xy.y,xy.y),0);
+            float projected=dot(n,vto)+(abs(dot(x,n.xy))*xy.x+abs(dot(y,n.xy))*xy.y);
+            if(projected<=0.0f)continue;
+            float d2=dot(nearest,nearest)+12000.0f;
+            float w=source.energy.x*saturate(projected*rsqrt(d2))*vto.z*rsqrt(d2)/(d2+0.11f*dot(xy,xy));
+            lampSum+=w;
+            if(random1(seed)*lampSum<w) {lampChoice=w;selected=j;}
+        }
+        if(lampChoice>0.0f) {
+            PanelLamp lamp=lamps[selected];
+            float2 xi=random2(seed);
+            float2 sub=lamp.center.w>0.5f?disk(xi):2*xi-1;
+            float invPdf=lampSum/lampChoice;
+            if(lamp.axes.z>4*lamp.axes.w) {
+                float3 r=at-lamp.center.xyz;
+                float x=dot(r.xy,lamp.axes.xy);
+                float width=max(5.0f,length(r-float3(x*lamp.axes.xy,0)));
+                float low=atan((-lamp.axes.z-x)/width),high=atan((lamp.axes.z-x)/width);
+                float t=tan(mix(low,high,xi.x));
+                sub.x=clamp((x+t*width)/lamp.axes.z,-1.0f,1.0f);
+                invPdf*=width*(high-low)*(1+t*t)/(2*lamp.axes.z);
+            }
+            float3 delta=panelPoint(lamp,sub)-at;
+            float len=length(delta);
+            float3 l=delta/len;
+            if(dot(n,l)>0 && dot(g,l)>0 && len>eps*5 && !blocked(accel,at,l,len-4*eps,c,vertices,indices,parts)){
+                float3 energy=lamp.energy.rgb*(l.z*invPdf/(len*len+12000.0f));
+                radiance+=weight*min(lobe(n,v,l,f0,diffuse,max(rough,0.27f),energy),float3(5.0f));
+            }
+        }
+        float3 fr=fresnel(f0,saturate(dot(n,v)));
+        float chooseSpec=clamp(dot(fr,float3(0.2126f,0.7152f,0.0722f)),0.09f,0.88f);
+        if(metallic>0.96f) chooseSpec=0.98f;
+        if(bounce==0 && metallic<0.3f && rough<0.38f) chooseSpec=max(chooseSpec,0.19f);
+        if(random1(seed)<chooseSpec) {
+            float alpha=rough*rough;
+            float3 h=microfacet(n,v,alpha,random2(seed));
+            dir=reflect(-v,h);
+            if(dot(n,dir)<=0) break;
+            weight*=fresnel(f0,saturate(dot(v,h)))*smith(dot(n,dir),alpha)/chooseSpec;
+        } else {
+
+            dir=cosineRay(n,diffuseSample);
+            weight*=diffuse*(1-fr)/(1-chooseSpec);
+        }
+        if(dot(dir,g)<=0 || max(max(weight.r,weight.g),weight.b)<0.001f) break;
+        if(bounce>=2) {
+            float survive=clamp(max(max(weight.r,weight.g),weight.b),0.25f,0.92f);
+            if(random1(seed)>survive) break;
+            weight/=survive;
+        }
+        origin=at;
+        sunSample=random2(seed);diffuseSample=random2(seed);
+        bounce++;
+    }
+    float fraction=1.0f/float(c.sampleIndex+1u);
+    float3 color=all(isfinite(radiance))?clamp(radiance,0.0f,14.0f):float3(0);
+    float edge=0;
+    if(c.sampleIndex>0) {
+        float4 old=sum.read(gid);
+        color=mix(old.rgb,color,fraction);
+        float4 previous=albedo.read(gid);
+        float4 guide=geometry.read(gid);
+        bool crossSurface=previous.w!=identity || dot(guide.xyz,firstNormal)<0.90f;
+        edge=mix(old.w,float(crossSurface && guide.w>0),fraction);
+        identity=previous.w;
+        firstColor=mix(previous.rgb,firstColor,fraction);
+    } else {
+        geometry.write(float4(firstNormal,firstDepth),gid);
+    }
+    sum.write(float4(color,edge),gid);
+    albedo.write(float4(firstColor,identity),gid);
+}
+
+// Multiscale, geometry-aware filter. Separate transport from reflectance
+// before filtering so the user's actual grain and grout remain sharp.
+kernel void develop(constant Capture &c [[buffer(0)]],constant uint &step [[buffer(1)]],
+    texture2d<float,access::read> input [[texture(0)]],
+    texture2d<float,access::read> geo [[texture(1)]],
+    texture2d<float,access::read> material [[texture(2)]],
+    texture2d<float,access::write> output [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if(gid.x>=input.get_width() || gid.y>=input.get_height()) return;
+    float4 center=geo.read(gid);
+    float4 centerMaterial=material.read(gid);
+    float3 base=centerMaterial.rgb+0.10f;
+    float4 unfiltered=input.read(gid);
+    float3 value=unfiltered.rgb/base;
+    float3 sum=value;float total=1;
+    float pixel=2*c.frame.up.w/float(input.get_height());
+    if(c.frame.clip.z>0.5f) pixel*=max(0.05f,center.w/c.frame.eye.w);
+    float noiseLimit=clamp(4.0f/sqrt(float(c.sampleIndex+1)),0.28f,1.75f);
+    float tapWeights[3]={1.0f,0.68f,0.18f};
+    bool sky=center.w==0 && c.frame.options.y==3.0f;
+    if(!sky) for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
+        if((i==0 && j==0) || (abs(i)+abs(j)>3)) continue;
+        int2 ij=int2(gid)+int2(i,j)*int(step);
+        if(any(ij<0) || ij.x>=int(input.get_width()) || ij.y>=int(input.get_height())) continue;
+        uint2 id=uint2(ij);
+        float4 ng=geo.read(id);
+        if((center.w==0)!=(ng.w==0)) continue;
+        float normal=center.w==0 ? 1.0f : powr(saturate(dot(ng.xyz,center.xyz)),40.0f);
+        if(normal<0.002f)continue;
+        float zDist=abs(ng.w-center.w)/(float(step)*pixel+0.000001f);
+        float4 otherMaterial=material.read(id);
+        if(otherMaterial.w!=centerMaterial.w) continue;
+        float3 reflectance=otherMaterial.rgb+0.10f;
+        float3 s=input.read(id).rgb/reflectance;
+        float weight=tapWeights[abs(i)]*tapWeights[abs(j)]*normal;
+        weight*=exp(-zDist*0.28f-5.0f*length(reflectance-base)-10.0f*abs(input.read(id).w-unfiltered.w));
+        float lightDiff=length(s-value)/(0.45f+min(length(value),length(s)));
+        // Do not isolate bright Monte Carlo outliers during the first pass.
+        float bilateral=exp(-min(lightDiff/noiseLimit,step==1 ? 0.82f : 2.6f));
+        weight*=bilateral;
+        sum+=s*weight;total+=weight;
+    }
+    float preserve=saturate(unfiltered.w*4)*0.52f;
+    output.write(float4(mix((sum/total)*base,unfiltered.rgb,preserve),unfiltered.w),gid);
+}
+kernel void expose(constant Capture& c [[buffer(0)]],
+    texture2d<float,access::read> light [[texture(0)]],
+    texture2d<float,access::write> image [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if(gid.x>=image.get_width() || gid.y>=image.get_height()) return;
+    float3 rgb=photograph(light.read(gid).rgb*c.frame.options.w);
+    float3 srgb=select(1.055f*pow(rgb,float3(1.0f/2.4f))-0.055f,12.92f*rgb,rgb<=0.0031308f);
+    image.write(float4(saturate(srgb),1),gid);
+}
+

@@ -1,0 +1,14 @@
+ProCAD finish comparison,"Illustrative USD · includes example rates"
+A,"As imported"
+B,"Parquet & sage"
+Omitted non-finish bodies,0
+Unpriced changes,0
+Flooring includes full slab footprints where finish floors are absent.
+Materials only. Verify actual supplier prices and modeled quantities. Labor and tax excluded.
+
+Scope,Finish,Unit,Quantity A,Quantity B,Allowance %,Price USD,Source,Subtotal A USD,Subtotal B USD,Change USD
+Flooring,"Herringbone",m²,0,75.4325,0,182.986477,Example,0,13803.13,13803.13
+Flooring,"Oak planks",m²,75.4325,0,0,86.111283,Example,6495.59,0,-6495.59
+Wall,"Plaster",m²,139.155,0,0,21.527821,Example,2995.7,0,-2995.7
+Wall,"Sage",m²,0,139.155,0,43.055642,Example,0,5991.41,5991.41
+Priced subtotals,,,,,,,,9491.29,19794.54,10303.25

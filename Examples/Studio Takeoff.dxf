@@ -1,0 +1,364 @@
+  0
+SECTION
+  2
+HEADER
+  9
+$ACADVER
+  1
+AC1015
+  9
+$INSUNITS
+ 70
+4
+  9
+$HANDSEED
+  5
+100C
+  0
+ENDSEC
+  0
+SECTION
+  2
+TABLES
+  0
+TABLE
+  2
+LAYER
+  5
+2
+100
+AcDbSymbolTable
+ 70
+6
+  0
+LAYER
+  5
+100
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+0
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+LAYER
+  5
+101
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+G-QTO-1-AREA
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+LAYER
+  5
+102
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+G-QTO-2-RUN
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+LAYER
+  5
+103
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+G-QTO-3-COUNT
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+LAYER
+  5
+104
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+G-QTO-4-COUNT
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+LAYER
+  5
+105
+330
+2
+100
+AcDbSymbolTableRecord
+100
+AcDbLayerTableRecord
+  2
+G-QTO-5-COUNT
+ 70
+0
+ 62
+7
+  6
+Continuous
+  0
+ENDTAB
+  0
+ENDSEC
+  0
+SECTION
+  2
+ENTITIES
+  0
+LWPOLYLINE
+  5
+1001
+100
+AcDbEntity
+  8
+G-QTO-1-AREA
+100
+AcDbPolyline
+ 90
+6
+ 70
+1
+ 10
+-1000.0
+ 20
+-3300.0
+ 10
+5000.0
+ 20
+-3300.0
+ 10
+5000.0
+ 20
+-1050.0
+ 10
+3500.0
+ 20
+-1050.0
+ 10
+3500.0
+ 20
+200.0
+ 10
+-1000.0
+ 20
+200.0
+  0
+LWPOLYLINE
+  5
+1002
+100
+AcDbEntity
+  8
+G-QTO-2-RUN
+100
+AcDbPolyline
+ 90
+4
+ 70
+0
+ 10
+-4800.0
+ 20
+900.0
+ 10
+-4800.0
+ 20
+3200.0
+ 10
+-1600.0
+ 20
+3200.0
+ 10
+-1600.0
+ 20
+900.0
+  0
+POINT
+  5
+1003
+100
+AcDbEntity
+  8
+G-QTO-3-COUNT
+100
+AcDbPoint
+ 10
+-3800.0
+ 20
+-2300.0
+ 30
+0.0
+  0
+POINT
+  5
+1004
+100
+AcDbEntity
+  8
+G-QTO-3-COUNT
+100
+AcDbPoint
+ 10
+-2200.0
+ 20
+-2300.0
+ 30
+0.0
+  0
+POINT
+  5
+1005
+100
+AcDbEntity
+  8
+G-QTO-3-COUNT
+100
+AcDbPoint
+ 10
+-3800.0
+ 20
+-650.0
+ 30
+0.0
+  0
+POINT
+  5
+1006
+100
+AcDbEntity
+  8
+G-QTO-3-COUNT
+100
+AcDbPoint
+ 10
+-2200.0
+ 20
+-650.0
+ 30
+0.0
+  0
+POINT
+  5
+1007
+100
+AcDbEntity
+  8
+G-QTO-4-COUNT
+100
+AcDbPoint
+ 10
+3100.0
+ 20
+1600.0
+ 30
+0.0
+  0
+POINT
+  5
+1008
+100
+AcDbEntity
+  8
+G-QTO-4-COUNT
+100
+AcDbPoint
+ 10
+4500.0
+ 20
+1600.0
+ 30
+0.0
+  0
+POINT
+  5
+1009
+100
+AcDbEntity
+  8
+G-QTO-5-COUNT
+100
+AcDbPoint
+ 10
+-750.0
+ 20
+1900.0
+ 30
+0.0
+  0
+POINT
+  5
+100A
+100
+AcDbEntity
+  8
+G-QTO-5-COUNT
+100
+AcDbPoint
+ 10
+1800.0
+ 20
+1250.0
+ 30
+0.0
+  0
+POINT
+  5
+100B
+100
+AcDbEntity
+  8
+G-QTO-5-COUNT
+100
+AcDbPoint
+ 10
+1800.0
+ 20
+3000.0
+ 30
+0.0
+  0
+ENDSEC
+  0
+EOF

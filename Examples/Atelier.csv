@@ -1,0 +1,26 @@
+ProCAD finish comparison,"Illustrative USD · includes example rates"
+A,"Warm walnut"
+B,"Oak & sage"
+Omitted non-finish bodies,42
+Unpriced changes,0
+Materials only. Verify actual supplier prices and modeled quantities. Labor and tax excluded.
+
+Scope,Finish,Unit,Quantity A,Quantity B,Allowance %,Price USD,Source,Subtotal A USD,Subtotal B USD,Change USD
+Backsplash,"Glazed tile",m²,2.9568,0,0,96.875194,Example,286.44,0,-286.44
+Backsplash,"Sage tile",m²,0,2.9568,0,129.166925,Example,0,381.92,381.92
+Baseboard,"Graphite",m,6.82,6.82,0,19.685039,Example,134.25,134.25,0
+Baseboard,"Linen",m,3.55,3.55,0,13.12336,Example,46.59,46.59,0
+Cabinet,"Ink blue",m²,14.93148,0,0,86.111283,Example,1285.77,0,-1285.77
+Cabinet,"Linen",m²,17.30576,0,0,64.583463,Example,1117.67,0,-1117.67
+Cabinet,"Walnut",m²,21.00112,0,0,172.222567,Example,3616.87,0,-3616.87
+Cabinet,"White oak",m²,0,53.23836,0,118.403015,Example,0,6303.58,6303.58
+Counter,"Calacatta",m²,6.905542,0,0,678.126356,Example,4682.83,0,-4682.83
+Counter,"Soapstone",m²,0,6.905542,0,839.585013,Example,0,5797.79,5797.79
+Crown,"Linen",m,4.53,14.72,0,13.12336,Example,59.45,193.18,133.73
+Crown,"Porcelain",m,10.19,0,0,13.12336,Example,133.73,0,-133.73
+Flooring,"Oak planks",m²,29.14,0,0,86.111283,Example,2509.28,0,-2509.28
+Flooring,"Porcelain tile",m²,0,29.14,0,53.819552,Example,0,1568.3,1568.3
+Hardware,"Brass",ea,60,0,0,12,Example,720,0,-720
+Hardware,"Graphite",ea,0,60,0,6,Example,0,360,360
+Wall,"Linen",m²,25.749,25.749,0,43.055642,Example,1108.64,1108.64,0
+Priced subtotals,,,,,,,,15701.52,15894.25,192.73

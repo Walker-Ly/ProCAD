@@ -1,0 +1,41 @@
+ProCAD finish comparison,"Illustrative USD · includes example rates"
+A,"Juniper · zinc & oak"
+B,"Orchard · clay & cedar"
+Omitted non-finish bodies,131
+Unpriced changes,0
+Levels with separate flooring exclude slab tops.
+Materials only. Verify actual supplier prices and modeled quantities. Labor and tax excluded.
+
+Scope,Finish,Unit,Quantity A,Quantity B,Allowance %,Price USD,Source,Subtotal A USD,Subtotal B USD,Change USD
+Backsplash,"Glazed tile",m²,0.5184,0.5184,0,96.875194,Example,50.22,50.22,0
+Baseboard,"Graphite",m,3.79,3.79,0,19.685039,Example,74.61,74.61,0
+Baseboard,"Linen",m,1.1,1.1,0,13.12336,Example,14.44,14.44,0
+Cabinet,"Sage",m²,0,17.4486,0,86.111283,Example,0,1502.52,1502.52
+Cabinet,"Walnut",m²,17.4486,0,0,172.222567,Example,3005.04,0,-3005.04
+Ceiling,"Linen",m²,61.11,61.11,0,64.583463,Example,3946.7,3946.7,0
+Cladding,"Cedar siding",m²,50.9603,68.5563,0,107.639104,Example,5485.32,7379.34,1894.02
+Cladding,"Painted lap",m²,17.596,0,0,75.347373,Example,1325.81,0,-1325.81
+Counter,"Calacatta",m²,2.47015,2.47015,0,678.126356,Example,1675.07,1675.07,0
+Deck,"Teak deck",m²,19.52,0,0,86.111283,Example,1680.89,0,-1680.89
+Deck,"Walnut planks",m²,0,19.52,0,129.166925,Example,0,2521.34,2521.34
+Door leaf,"White oak",ea,2,2,0,320,Example,640,640,0
+Fence,"Cedar siding",m,52.24,52.24,0,82.020997,Example,4284.78,4284.78,0
+Flooring,"Herringbone",m²,0,66,0,182.986477,Example,0,12077.11,12077.11
+Flooring,"Oak planks",m²,66,0,0,86.111283,Example,5683.34,0,-5683.34
+Furniture,"Flax weave",ea,6,6,0,385,Example,2310,2310,0
+Furniture,"Teak deck",ea,2,2,0,465,Example,930,930,0
+Gable end,"Cedar siding",m²,9.9825,9.9825,0,107.639104,Example,1074.51,1074.51,0
+Gable roof,"Clay shingles",m²,0,90.94236,0,96.875194,Example,0,8810.06,8810.06
+Gable roof,"Zinc seam",m²,90.94236,0,0,129.166925,Example,11746.74,0,-11746.74
+Glazing,"Clear glass",m²,16.270044,16.270044,0,247.56994,Example,4027.97,4027.97,0
+Hardware,"Brass",ea,18,18,0,12,Example,216,216,0
+Hedge,"Boxwood",m,30,30,0,111.548556,Example,3346.46,3346.46,0
+Lawn,"Fescue",m²,225.548,225.548,0,21.527821,Example,4855.56,4855.56,0
+Paving,"Bluestone",m²,0,7.4232,0,182.986477,Example,0,1358.35,1358.35
+Paving,"Sandstone",m²,7.4232,0,0,129.166925,Example,958.83,0,-958.83
+Planting bed,"Bark mulch",m²,8.8888,8.8888,0,13.454888,Example,119.6,119.6,0
+Shrub,"Boxwood",ea,10,10,0,28,Example,280,280,0
+Tree,"Olive",ea,6,0,0,320,Example,1920,0,-1920
+Tree,"Red maple",ea,0,6,0,285,Example,0,1710,1710
+Wall,"Linen",m²,84.1883,84.1883,0,43.055642,Example,3624.78,3624.78,0
+Priced subtotals,,,,,,,,63276.67,66829.42,3552.75
